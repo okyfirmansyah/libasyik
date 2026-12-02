@@ -22,6 +22,23 @@ if(LIBASYIK_ENABLE_COVERAGE AND NOT MSVC)
     set(LIBASYIK_COVERAGE_FLAGS -O0 -g --coverage -fprofile-update=atomic)
 endif()
 
+# "address" or "thread". Needs a Boost built with the same sanitizer, see
+# tools/build_sanitizer_boost.sh: an ordinary Boost.Context switches stacks
+# without telling the sanitizer, which then crashes or reports nonsense.
+set(LIBASYIK_SANITIZER "" CACHE STRING "Build with a sanitizer: address or thread")
+if(LIBASYIK_SANITIZER)
+    if(LIBASYIK_SANITIZER STREQUAL "address")
+        add_compile_definitions(BOOST_USE_ASAN)
+    elseif(LIBASYIK_SANITIZER STREQUAL "thread")
+        add_compile_definitions(BOOST_USE_TSAN)
+    else()
+        message(FATAL_ERROR "LIBASYIK_SANITIZER must be address or thread")
+    endif()
+    add_compile_definitions(BOOST_USE_UCONTEXT)
+    add_compile_options(-fsanitize=${LIBASYIK_SANITIZER} -fno-omit-frame-pointer -g -O1)
+    add_link_options(-fsanitize=${LIBASYIK_SANITIZER})
+endif()
+
 add_subdirectory(src)
 
 # Unit tests, with the bundled Catch2 (the SQL cases need a PostgreSQL server).
