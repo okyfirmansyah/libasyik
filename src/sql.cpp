@@ -60,18 +60,21 @@ static std::unique_ptr<sql_session::notify_stream_type> make_notify_stream(
 
 sql_session_ptr sql_pool::get_session(service_ptr as)
 {
-  auto session = std::make_shared<sql_session>(sql_session::private_{});
-
+  std::unique_ptr<soci::session> soci_session;
   {
-    std::lock_guard<fibers::mutex> l(mtx_);
+    std::unique_lock<fibers::mutex> l(mtx_);
     while (soci_sessions.empty()) {
-      mtx_.unlock();
+      l.unlock();
+      // throws when the service is stopped: l must not be locked again by
+      // then, and there must be no sql_session without a connection yet
       asyik::sleep_for(std::chrono::milliseconds(5));
-      mtx_.lock();
+      l.lock();
     }
-    session->soci_session = std::move(soci_sessions.front());
+    soci_session = std::move(soci_sessions.front());
     soci_sessions.pop_front();
   }
+  auto session = std::make_shared<sql_session>(sql_session::private_{});
+  session->soci_session = std::move(soci_session);
   session->pool = shared_from_this();
   session->service = as;
 
@@ -91,9 +94,7 @@ void sql_session::begin()
 {
   service
       ->async([self = this]() {
-        std::lock_guard<std::mutex> l(self->conn_mtx);
-        self->soci_session->begin();
-        self->dispatch_notifications();
+        self->with_connection([self]() { self->soci_session->begin(); });
       })
       .get();
 }
@@ -102,9 +103,7 @@ void sql_session::commit()
 {
   service
       ->async([self = this]() {
-        std::lock_guard<std::mutex> l(self->conn_mtx);
-        self->soci_session->commit();
-        self->dispatch_notifications();
+        self->with_connection([self]() { self->soci_session->commit(); });
       })
       .get();
 }
@@ -113,14 +112,12 @@ void sql_session::rollback()
 {
   service
       ->async([self = this]() {
-        std::lock_guard<std::mutex> l(self->conn_mtx);
-        self->soci_session->rollback();
-        self->dispatch_notifications();
+        self->with_connection([self]() { self->soci_session->rollback(); });
       })
       .get();
 }
 
-void sql_session::dispatch_notifications()
+void sql_session::collect_notifications()
 {
   if (!notify_running) return;
   PGconn* conn = pg_conn(*soci_session);
@@ -132,15 +129,41 @@ void sql_session::dispatch_notifications()
     std::string payload = n->extra ? n->extra : std::string();
     PQfreemem(n);
 
-    notify_handler_t handler;
-    {
-      std::lock_guard<fibers::mutex> l(notify_mtx);
-      auto it = notify_handlers.find(ch);
-      if (it != notify_handlers.end()) handler = it->second;
-    }
-    if (handler && service)
-      service->execute([handler, ch, payload]() { handler(ch, payload); });
+    std::lock_guard<std::mutex> l(pending_mtx);
+    pending_notifications.emplace_back(std::move(ch), std::move(payload));
   }
+}
+
+void sql_session::deliver_notifications()
+{
+  // One fiber delivers at a time, so that notifications stay in order; it
+  // also takes those collected meanwhile by others.
+  std::unique_lock<std::mutex> l(pending_mtx);
+  if (delivering) return;
+  delivering = true;
+  try {
+    while (!pending_notifications.empty()) {
+      auto n = std::move(pending_notifications.front());
+      pending_notifications.pop_front();
+      l.unlock();  // both of the following can suspend this fiber
+
+      notify_handler_t handler;
+      {
+        std::lock_guard<fibers::mutex> hl(notify_mtx);
+        auto it = notify_handlers.find(n.first);
+        if (it != notify_handlers.end()) handler = it->second;
+      }
+      if (handler && service)
+        service->execute([handler, n]() { handler(n.first, n.second); });
+
+      l.lock();
+    }
+  } catch (...) {
+    if (!l.owns_lock()) l.lock();
+    delivering = false;
+    throw;
+  }
+  delivering = false;
 }
 
 // Runs a LISTEN/UNLISTEN command; failures (e.g. a dead connection) are
@@ -214,8 +237,9 @@ void sql_session::listen(const std::string& channel, notify_handler_t handler)
       self->notify_running = false;  // connection lost
       return;
     }
-    self->dispatch_notifications();
+    self->collect_notifications();
     busy.unlock();
+    self->deliver_notifications();
 
     if (self->notify_stream && self->notify_running)
       self->notify_stream->async_wait(notify_stream_type::wait_read,

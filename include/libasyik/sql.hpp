@@ -2,11 +2,14 @@
 #define LIBASYIK_ASYIK_SQL_HPP
 
 #include <atomic>
+#include <deque>
 #include <functional>
 #include <list>
 #include <mutex>
 #include <string>
+#include <type_traits>
 #include <unordered_map>
+#include <utility>
 
 #include "aixlog.hpp"
 #include "asyik_fwd.hpp"
@@ -164,9 +167,9 @@ class sql_session : public std::enable_shared_from_this<sql_session> {
   {
     service
         ->async([&args..., s, self = this]() {
-          std::lock_guard<std::mutex> l(self->conn_mtx);
-          ((*self->soci_session << s), ..., std::forward<Args>(args));
-          self->dispatch_notifications();
+          self->with_connection([&]() {
+            ((*self->soci_session << s), ..., std::forward<Args>(args));
+          });
         })
         .get();
   };
@@ -192,12 +195,11 @@ class sql_session : public std::enable_shared_from_this<sql_session> {
   {
     return service
         ->async([&args..., s, self = this]() {
-          std::lock_guard<std::mutex> l(self->conn_mtx);
-          soci::rowset<soci::row> rs =
-              ((self->soci_session->prepare << s), ...,
-               std::forward<Args>(args));
-          self->dispatch_notifications();
-          return rs;
+          return self->with_connection([&]() {
+            soci::rowset<soci::row> rs = ((self->soci_session->prepare << s),
+                                          ..., std::forward<Args>(args));
+            return rs;
+          });
         })
         .get();
   };
@@ -231,13 +233,44 @@ class sql_session : public std::enable_shared_from_this<sql_session> {
  private:
   // libpq connections are not thread-safe: queries run on async() workers
   // while the LISTEN watcher reads notifications on the service thread.
-  // Every use of the connection holds this lock.
+  // Every use of the connection holds this lock. It is a thread mutex: never
+  // suspend the fiber while holding it, or another fiber of the same worker
+  // can wait for it and block the only thread able to release it.
   std::mutex conn_mtx;
 
-  // Hands notifications libpq has received to their handlers; the caller
-  // holds conn_mtx. Queries call it too, since a query reads whatever
+  // Notifications read from the connection, not yet handed to their handlers.
+  // Never suspend while holding pending_mtx either.
+  std::mutex pending_mtx;
+  std::deque<std::pair<std::string, std::string>> pending_notifications;
+  bool delivering = false;
+
+  // Moves the notifications libpq has received to pending_notifications; the
+  // caller holds conn_mtx. Queries call it too, since a query reads whatever
   // arrives on the connection while it runs.
-  void dispatch_notifications();
+  void collect_notifications();
+
+  // Hands pending notifications to their handlers. Can suspend the fiber: the
+  // caller must not hold conn_mtx.
+  void deliver_notifications();
+
+  // Runs f holding the connection, then delivers what arrived meanwhile.
+  template <typename F>
+  auto with_connection(F&& f) -> decltype(f())
+  {
+    std::unique_lock<std::mutex> l(conn_mtx);
+    if constexpr (std::is_void_v<decltype(f())>) {
+      f();
+      collect_notifications();
+      l.unlock();
+      deliver_notifications();
+    } else {
+      auto result = f();
+      collect_notifications();
+      l.unlock();
+      deliver_notifications();
+      return result;
+    }
+  }
 
   friend class sql_pool;
 };
