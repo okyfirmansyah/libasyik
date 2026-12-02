@@ -306,3 +306,51 @@ TEST_CASE("The server keeps accepting after running out of file descriptors",
   });
 }
 #endif
+
+TEST_CASE("websocket close() drops a connection whose peer does not answer",
+          "[http][websocket]")
+{
+  // close() used to return after its timeout with async_close still pending.
+  // Destroying a TLS websocket then freed the OpenSSL engine that operation
+  // was going to use (see also "TLS websocket keeps working after its server
+  // is gone" with LIBASYIK_SANITIZER=address).
+  asio::io_context peer_io;
+  tcp::acceptor acceptor(peer_io, tcp::endpoint(tcp::v4(), 0));
+  const auto port = acceptor.local_endpoint().port();
+  std::atomic<bool> peer_saw_eof{false};
+
+  // accepts the websocket and then only reads raw bytes
+  std::thread peer([&]() {
+    beast::error_code ec;
+    beast::websocket::stream<tcp::socket> ws(acceptor.accept());
+    ws.accept(ec);
+    char buf[256];
+    while (!ec) ws.next_layer().read_some(asio::buffer(buf), ec);
+    peer_saw_eof = true;
+  });
+
+  auto as = asyik::make_service();
+  bool closed_in_time = false;
+  std::chrono::steady_clock::duration took{};
+  as->execute([&]() {
+    struct stopper {
+      asyik::service_ptr as;
+      ~stopper() { as->stop(); }
+    } stop_on_exit{as};
+
+    auto client = asyik::make_websocket_connection(
+        as, "ws://127.0.0.1:" + std::to_string(port) + "/");
+    const auto start = std::chrono::steady_clock::now();
+    client->close(websocket_close_code::normal, "bye");
+    took = std::chrono::steady_clock::now() - start;
+
+    // the client still exists: its destructor is not what closes the socket
+    for (int i = 0; i < 100 && !peer_saw_eof; i++)
+      asyik::sleep_for(std::chrono::milliseconds(20));
+    closed_in_time = peer_saw_eof;
+  });
+  as->run();
+  peer.join();
+  REQUIRE(closed_in_time);
+  REQUIRE(took < std::chrono::seconds(5));
+}

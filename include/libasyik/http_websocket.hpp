@@ -183,7 +183,14 @@ class websocket_impl : public websocket {
                    .get();
       if (f.wait_for(std::chrono::seconds(2)) ==
           fibers::future_status::timeout) {
-        return;
+        // The peer does not answer the close frame. async_close must not stay
+        // pending: it would outlive the stream once the caller drops this
+        // websocket, and a TLS read it left behind would then use the freed
+        // OpenSSL engine. Closing the socket makes it complete.
+        asio::dispatch(ws->get_executor(), use_fiber_future([ws_ = ws]() {
+                         beast::get_lowest_layer(*ws_).close();
+                       }))
+            .get();
       }
 
       f.get();
