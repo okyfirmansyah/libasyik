@@ -829,3 +829,29 @@ TEST_CASE("execute() and async() keep temporary arguments alive",
   });
   as->run();
 }
+
+TEST_CASE("tasks queued behind stop() do not leave their futures pending",
+          "[service]")
+{
+  auto as = asyik::make_service();
+  std::vector<fibers::future<void>> futures;
+
+  as->execute([as, &futures]() {
+    // let the run loop reach its deep-idle phase, so that it does not close
+    // the task queue before the tasks below are in it
+    asyik::sleep_for(std::chrono::milliseconds(100));
+    as->stop();
+    while (!as->is_stopped()) boost::this_fiber::yield();
+    for (int i = 0; i < 8; i++) futures.push_back(as->execute([]() {}));
+  });
+  as->run();
+
+  // `as` is still alive here: the promises must not depend on its destruction
+  REQUIRE(futures.size() == 8);
+  int pending = 0;
+  for (auto& f : futures)
+    if (f.wait_for(std::chrono::milliseconds(100)) !=
+        fibers::future_status::ready)
+      pending++;
+  REQUIRE(pending == 0);
+}

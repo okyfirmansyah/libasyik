@@ -175,6 +175,18 @@ void service::run(bool stop_on_complete)
 
   fb.join();
 
+  // The dispatcher leaves once `stopped` is set, with whatever was queued
+  // behind stop(). Those tasks will not run: destroy them, so that their
+  // promises break and nobody waits for them forever. The queue is closed, so
+  // none can follow. Must precede phase 2, whose fibers may be waiting.
+  // (Modelled in formal/ServiceLifecycle.tla.)
+  {
+    std::function<void()> discarded;
+    while (execute_tasks->try_pop(discarded) ==
+           boost::fibers::channel_op_status::success)
+      discarded = {};
+  }
+
   // Phase 2: wait until every active fiber has both finished executing its task
   // AND destroyed its captured objects (tsk_in = {} above). This guarantees
   // that Asio-registered objects (beast websocket streams, etc.) are destroyed
