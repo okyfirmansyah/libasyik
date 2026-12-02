@@ -1,5 +1,14 @@
 cmake_minimum_required(VERSION 3.14)
-project(libasyik)
+
+# include/libasyik/version.hpp is the one place the version is set
+file(STRINGS ${CMAKE_CURRENT_LIST_DIR}/include/libasyik/version.hpp LIBASYIK_VERSION_DEFINES
+     REGEX "#define LIBASYIK_VERSION_(MAJOR|MINOR|PATCH) ")
+string(REGEX REPLACE "[^;]*_(MAJOR|MINOR|PATCH) +([0-9]+)" "\\2" LIBASYIK_VERSION_PARTS "${LIBASYIK_VERSION_DEFINES}")
+string(REPLACE ";" "." LIBASYIK_VERSION "${LIBASYIK_VERSION_PARTS}")
+project(libasyik VERSION ${LIBASYIK_VERSION})
+
+# CMAKE_INSTALL_INCLUDEDIR and CMAKE_INSTALL_LIBDIR, used by install() below
+include(GNUInstallDirs)
 
 SET(LIBASYIK_ENABLE_SOCI ON CACHE BOOL "Libasyik Enable SOCI")
 SET(LIBASYIK_ENABLE_SSL_SERVER ON CACHE BOOL "Libasyik Enable SSL/HTTPS Server Support")
@@ -13,9 +22,21 @@ if(LIBASYIK_ENABLE_COVERAGE AND NOT MSVC)
     set(LIBASYIK_COVERAGE_FLAGS -O0 -g --coverage -fprofile-update=atomic)
 endif()
 
-add_subdirectory(external/Catch2)
 add_subdirectory(src)
-add_subdirectory(tests)
+
+# Unit tests, with the bundled Catch2 (the SQL cases need a PostgreSQL server).
+# On by default only when libasyik is the top-level project, not when it is
+# pulled in with add_subdirectory() or FetchContent.
+if(CMAKE_SOURCE_DIR STREQUAL PROJECT_SOURCE_DIR)
+    set(LIBASYIK_IS_TOP_LEVEL ON)
+else()
+    set(LIBASYIK_IS_TOP_LEVEL OFF)
+endif()
+option(LIBASYIK_BUILD_TESTS "Build the libasyik_test executable and the bundled Catch2" ${LIBASYIK_IS_TOP_LEVEL})
+if(LIBASYIK_BUILD_TESTS)
+    add_subdirectory(external/Catch2)
+    add_subdirectory(tests)
+endif()
 
 # Optional soak (long-running stability) test executable, run locally:
 #   cmake -DLIBASYIK_BUILD_SOAK=ON ..  &&  ./tests/soak/libasyik_soak --help
@@ -69,11 +90,28 @@ install(
     DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/${PROJECT_NAME}/external/"
 )
 
+# The config finds libasyik's dependencies for the consumer, which depend on
+# the build options; the version file makes find_package(libasyik 1.10) work.
+include(CMakePackageConfigHelpers)
+configure_package_config_file(
+    ${PROJECT_NAME}-config.cmake.in
+    ${PROJECT_BINARY_DIR}/${PROJECT_NAME}-config.cmake
+    INSTALL_DESTINATION "${CMAKE_INSTALL_LIBDIR}/cmake/${PROJECT_NAME}"
+)
+write_basic_package_version_file(
+    ${PROJECT_BINARY_DIR}/${PROJECT_NAME}-config-version.cmake
+    COMPATIBILITY SameMajorVersion
+)
 install(
-    FILES ${PROJECT_NAME}-config.cmake DESTINATION "${CMAKE_INSTALL_LIBDIR}/cmake/${PROJECT_NAME}"
+    FILES ${PROJECT_BINARY_DIR}/${PROJECT_NAME}-config.cmake
+          ${PROJECT_BINARY_DIR}/${PROJECT_NAME}-config-version.cmake
+    DESTINATION "${CMAKE_INSTALL_LIBDIR}/cmake/${PROJECT_NAME}"
 )
 
+# Not libasyik.cmake: the exported file loads its per-configuration parts with
+# a libasyik-*.cmake glob, which would pick up the config files above too
 install(
     EXPORT ${PROJECT_NAME}
+    FILE ${PROJECT_NAME}-targets.cmake
     DESTINATION "${CMAKE_INSTALL_LIBDIR}/cmake/${PROJECT_NAME}"
 )
