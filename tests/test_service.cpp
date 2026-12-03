@@ -295,9 +295,9 @@ TEST_CASE("testing complex async and execute interaction", "[service]")
 #ifdef __SANITIZE_THREAD__
   // GCC 10's TSan leaks memory mappings for every fiber that used a mutex or an
   // atomic, and 751 fibers a round soon exceed vm.max_map_count.
-  constexpr int rounds = 5;
+  static constexpr int rounds = 5;
 #else
-  constexpr int rounds = 500;
+  static constexpr int rounds = 500;
 #endif
   auto as = asyik::make_service();
   int count = 0;
