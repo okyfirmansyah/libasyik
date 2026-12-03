@@ -36,9 +36,12 @@ service::service(struct service::private_&&)
           std::make_shared<fibers::buffered_channel<std::function<void()>>>(
               1024))
 {
-  if (!default_log_sink)
+  // services can be created by several threads at once
+  static std::once_flag log_once;
+  std::call_once(log_once, []() {
     default_log_sink =
         AixLog::Log::init<AixLog::SinkCout>(AixLog::Severity::info);
+  });
   fibers::use_scheduling_algorithm<asyik::asyik_round_robin>();
   execute_task_count = 0;
 }
