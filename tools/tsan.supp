@@ -1,8 +1,9 @@
-# Boost's refcounts use a release decrement plus an acquire fence; TSan does
-# not model fences.
+# Boost.Fiber's shared states are released with a release decrement plus an
+# acquire fence; TSan does not model fences. The first frame can be inlined.
 race:boost::fibers::detail::intrusive_ptr_release
-# GCC 10's TSan does not intercept pthread_cond_clockwait (steady clock waits),
-# so it misses that the condition variable releases the mutex.
-mutex:asyik::asyik_round_robin
-race:asyik::asyik_round_robin::notify
-race:asyik::asyik_round_robin::suspend_until
+race:boost::fibers::detail::shared_state_object*::deallocate_future
+race:boost::fibers::detail::shared_state_object*::~shared_state_object
+# libstdc++ fills the cache of the shared "C" locale facet without a lock, always
+# with the same values. Seen when std::regex is compiled.
+race:std::ctype<char>::narrow
+race:std::__detail::_Scanner<char>::_M_eat_escape_ecma

@@ -8,7 +8,7 @@
 # Then: cmake -DLIBASYIK_SANITIZER=address -DCMAKE_PREFIX_PATH=PREFIX ...
 # Run the tests with ASLR off, or old sanitizers fail at random on new kernels:
 #   ASAN_OPTIONS=detect_leaks=0 setarch x86_64 -R tests/libasyik_test
-#   TSAN_OPTIONS=suppressions=$PWD/tools/tsan.supp setarch x86_64 -R ...
+#   tools/test_each.sh tests/libasyik_test          # TSan, sets the options
 #
 # ThreadSanitizer needs GCC 10+ or Clang 9+ (fiber API): TOOLSET=gcc-10, and
 # CMAKE_CXX_COMPILER=g++-10 for libasyik. JOBS sets the number of build jobs.
@@ -20,6 +20,10 @@ case $san in
   thread) def=BOOST_USE_TSAN ;;
   *) echo "unknown sanitizer: $san" >&2; exit 2 ;;
 esac
+extra=
+if [ "$san" = thread ]; then
+  extra=" --include=$(cd "$(dirname "$0")" && pwd)/tsan_gcc10.hpp"
+fi
 tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
 if [ -z "$src" ]; then
   u=$(echo $BOOST_VERSION | tr . _)
@@ -32,7 +36,7 @@ cd "$src"
 ./b2 -j"${JOBS:-4}" -d0 --build-dir="$tmp/build" --prefix="$prefix" \
   variant=debug link=static context-impl=ucontext toolset="${TOOLSET:-gcc}" \
   define=BOOST_USE_UCONTEXT define=$def \
-  cxxflags="-std=c++11 -fsanitize=$san -fno-omit-frame-pointer -g -O1" \
+  cxxflags="-std=c++11 -fsanitize=$san -fno-omit-frame-pointer -g -O1$extra" \
   linkflags="-fsanitize=$san" \
   --with-fiber --with-context --with-atomic --with-date_time \
   --with-filesystem --with-url install

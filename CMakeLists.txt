@@ -31,6 +31,8 @@ if(LIBASYIK_SANITIZER)
         add_compile_definitions(BOOST_USE_ASAN)
     elseif(LIBASYIK_SANITIZER STREQUAL "thread")
         add_compile_definitions(BOOST_USE_TSAN)
+        add_compile_options(
+            $<$<COMPILE_LANGUAGE:CXX>:--include=${CMAKE_CURRENT_SOURCE_DIR}/tools/tsan_gcc10.hpp>)
     else()
         message(FATAL_ERROR "LIBASYIK_SANITIZER must be address or thread")
     endif()
