@@ -12,6 +12,7 @@
 #include "libasyik/error.hpp"
 #include "libasyik/memcache.hpp"
 #include "libasyik/service.hpp"
+#include "thread_checks.hpp"
 
 namespace asyik {
 
@@ -34,20 +35,33 @@ constexpr std::chrono::milliseconds min_lifetime_1s{990};
 // (Checks that entries have expired need no such care: sleeps never return
 // early.)
 template <typename Lookup, typename T>
-bool expect_cached(test_clock::time_point since, Lookup&& lookup,
+bool expect_cached(asyik_test::thread_checks& checks,
+                   test_clock::time_point since, Lookup&& lookup,
                    const T& expected)
 {
   try {
-    // look up outside REQUIRE, which would swallow the out_of_range
     auto value = lookup();
-    REQUIRE(value == expected);
+    THREAD_REQUIRE(checks, value == expected);
     return true;
   } catch (std::out_of_range&) {
-    REQUIRE(test_clock::now() - since >= min_lifetime_1s);
+    THREAD_REQUIRE(checks, test_clock::now() - since >= min_lifetime_1s);
     LOG(WARNING) << "memcache entry expired because the test overslept; "
                     "check skipped\n";
     return false;
   }
+}
+
+// The same, for the main thread.
+template <typename Lookup, typename T>
+bool expect_cached(test_clock::time_point since, Lookup&& lookup,
+                   const T& expected)
+{
+  asyik_test::thread_checks checks;
+  bool cached = false;
+  checks.run(
+      [&]() { cached = expect_cached(checks, since, lookup, expected); });
+  checks.verify();
+  return cached;
 }
 }  // namespace
 
@@ -206,45 +220,46 @@ TEST_CASE("Testing multithreading")
   auto as = asyik::make_service();
   auto cache = asyik::make_memcache_mt<int, int, 1, 50>(as);
 
+  asyik_test::thread_checks checks;
   std::atomic<int> num_done{0};
   for (int i = 0; i < 64; i++)
-    as->async([cache, as, i, &num_done]() {
-      // test basic timeouts (see "Testing active pruning mechanism")
-      auto put_1 = test_clock::now();
-      cache->put(i * 10 + 1, 11);
-      cache->put(i * 10 + 2, 22);
-      cache->put(i * 10 + 3, 3);
-      asyik::sleep_for(std::chrono::milliseconds(800));
+    as->async([cache, as, i, &checks, &num_done]() {
+      checks.run([&]() {
+        // test basic timeouts (see "Testing active pruning mechanism")
+        auto put_1 = test_clock::now();
+        cache->put(i * 10 + 1, 11);
+        cache->put(i * 10 + 2, 22);
+        cache->put(i * 10 + 3, 3);
+        asyik::sleep_for(std::chrono::milliseconds(800));
 
-      auto get_1 = test_clock::now();
-      bool has_1 =
-          expect_cached(put_1, [&]() { return cache->get(i * 10 + 1); }, 11);
-      auto put_3 = test_clock::now();
-      cache->put(i * 10 + 3,
-                 33);  // update and relocate "3" to more recent partition
-      asyik::sleep_for(std::chrono::milliseconds(800));
+        auto get_1 = test_clock::now();
+        bool has_1 = expect_cached(
+            checks, put_1, [&]() { return cache->get(i * 10 + 1); }, 11);
+        auto put_3 = test_clock::now();
+        cache->put(i * 10 + 3,
+                   33);  // update and relocate "3" to more recent partition
+        asyik::sleep_for(std::chrono::milliseconds(800));
 
-      if (has_1)
-        expect_cached(get_1, [&]() { return cache->get(i * 10 + 1); }, 11);
-      expect_cached(put_3, [&]() { return cache->get(i * 10 + 3); }, 33);
-      // 2 should be out of range
-      try {
-        auto k = cache->at(i * 10 + 2);
+        if (has_1)
+          expect_cached(
+              checks, get_1, [&]() { return cache->get(i * 10 + 1); }, 11);
+        expect_cached(
+            checks, put_3, [&]() { return cache->get(i * 10 + 3); }, 33);
+        // 2 should be out of range
+        auto is_cached = [&](int key) {
+          try {
+            cache->at(key);
+            return true;
+          } catch (std::out_of_range&) {
+            return false;
+          }
+        };
+        THREAD_REQUIRE(checks, !is_cached(i * 10 + 2));
 
-        REQUIRE(false);
-      } catch (std::out_of_range& e) {
-        REQUIRE(true);
-      }
-
-      // try erasing an item
-      cache->erase(i * 10 + 1);
-      try {
-        auto k = cache->at(i * 10 + 1);
-
-        REQUIRE(false);
-      } catch (std::out_of_range& e) {
-        REQUIRE(true);
-      }
+        // try erasing an item
+        cache->erase(i * 10 + 1);
+        THREAD_REQUIRE(checks, !is_cached(i * 10 + 1));
+      });
 
       num_done++;
     });
@@ -256,6 +271,7 @@ TEST_CASE("Testing multithreading")
   });
 
   as->run();
+  checks.verify();
 }
 
 TEST_CASE("Testing long expiry does not overflow")

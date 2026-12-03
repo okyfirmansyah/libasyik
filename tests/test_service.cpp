@@ -9,6 +9,7 @@
 #include "libasyik/http.hpp"
 #include "libasyik/internal/use_fiber_future.hpp"
 #include "libasyik/service.hpp"
+#include "thread_checks.hpp"
 
 namespace asyik {
 void _TEST_invoke_service(){};
@@ -26,8 +27,9 @@ TEST_CASE("test log severity change")
 TEST_CASE("basic execute and async latency checking", "service")
 {
   auto as = asyik::make_service();
+  asyik_test::thread_checks checks;
 
-  as->execute([]() {
+  as->execute([&checks]() {
     auto as = asyik::get_current_service();
     REQUIRE(as);
 
@@ -51,25 +53,23 @@ TEST_CASE("basic execute and async latency checking", "service")
                 << "\n";
     });
     ts = std::chrono::high_resolution_clock::now();
-    as->async([as, ts]() {
-      REQUIRE(as == asyik::get_current_service());
+    as->async([as, ts, &checks]() {
+      checks.run([&]() {
+        THREAD_REQUIRE(checks, as == asyik::get_current_service());
 
-      auto diff = std::chrono::high_resolution_clock::now() - ts;
-      REQUIRE(
-          std::chrono::duration_cast<std::chrono::microseconds>(diff).count() <
-          20000);
-      LOG(INFO) << "duration async(us)="
-                << std::to_string(
-                       std::chrono::duration_cast<std::chrono::microseconds>(
-                           diff)
-                           .count())
-                << "\n";
+        auto us = std::chrono::duration_cast<std::chrono::microseconds>(
+                      std::chrono::high_resolution_clock::now() - ts)
+                      .count();
+        THREAD_REQUIRE(checks, us < 20000);
+        LOG(INFO) << "duration async(us)=" << std::to_string(us) << "\n";
+      });
       asyik::sleep_for(std::chrono::milliseconds(500));
       as->stop();
     });
   });
 
   as->run();
+  checks.verify();
 }
 
 TEST_CASE("very basic fiber execution", "[service]")
@@ -160,16 +160,21 @@ TEST_CASE("Test return value execute from async", "[service]")
 {
   auto as = asyik::make_service();
 
-  as->async([as]() {
-    REQUIRE(as == asyik::get_current_service());
+  asyik_test::thread_checks checks;
 
-    std::string test =
-        as->execute([]() -> std::string { return "hehe"; }).get();
-    REQUIRE(!test.compare("hehe"));
+  as->async([as, &checks]() {
+    checks.run([&]() {
+      THREAD_REQUIRE(checks, as == asyik::get_current_service());
+
+      std::string test =
+          as->execute([]() -> std::string { return "hehe"; }).get();
+      THREAD_REQUIRE(checks, !test.compare("hehe"));
+    });
     as->stop();
   });
 
   as->run();
+  checks.verify();
 }
 
 TEST_CASE("execute async", "[service]")
@@ -186,18 +191,20 @@ TEST_CASE("execute async", "[service]")
       .get();
 #if __cplusplus >= 201402L
   as->async(
-      [](auto& i) -> void {
-        std::this_thread::sleep_for(std::chrono::microseconds(0));
-        i++;
-      },
-      i);
+        [](auto& i) -> void {
+          std::this_thread::sleep_for(std::chrono::microseconds(0));
+          i++;
+        },
+        i)
+      .get();
 #else
   as->async(
-      [](std::atomic<int>& i) -> void {
-        std::this_thread::sleep_for(std::chrono::microseconds(0));
-        i++;
-      },
-      i);
+        [](std::atomic<int>& i) -> void {
+          std::this_thread::sleep_for(std::chrono::microseconds(0));
+          i++;
+        },
+        i)
+      .get();
 #endif
   as->async(
         [&i](string_view s, const std::string s2) -> void {
@@ -285,11 +292,18 @@ TEST_CASE("test proper cleanup of function object in async()", "[service]")
 
 TEST_CASE("testing complex async and execute interaction", "[service]")
 {
+#ifdef __SANITIZE_THREAD__
+  // GCC 10's TSan leaks memory mappings for every fiber that used a mutex or an
+  // atomic, and 751 fibers a round soon exceed vm.max_map_count.
+  constexpr int rounds = 5;
+#else
+  constexpr int rounds = 500;
+#endif
   auto as = asyik::make_service();
   int count = 0;
 
   std::thread th([&count, as]() {
-    for (int i = 0; i < 500; i++) {
+    for (int i = 0; i < rounds; i++) {
       as->execute([&count, as]() {
         asyik::sleep_for(std::chrono::microseconds(10));
         for (int j = 0; j < 10; j++)
@@ -315,7 +329,8 @@ TEST_CASE("testing complex async and execute interaction", "[service]")
 
   LOG(INFO) << "running complex async and execute..\n";
   as->execute([&count, as]() {
-    while (count < 170000) asyik::sleep_for(std::chrono::milliseconds(50));
+    while (count < rounds * 340)
+      asyik::sleep_for(std::chrono::milliseconds(50));
     LOG(INFO) << "complex async and execute loop finished!\n";
     as->stop();
   });
