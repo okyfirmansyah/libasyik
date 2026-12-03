@@ -7,6 +7,7 @@
 #include "libasyik/error.hpp"
 #include "libasyik/rate_limit.hpp"
 #include "libasyik/service.hpp"
+#include "thread_checks.hpp"
 
 namespace asyik {
 
@@ -83,13 +84,16 @@ TEST_CASE("Test rate limit basic")
     auto slow_limiter = asyik::make_rate_limit_memory(as, 100, 1);
     since = test_clock::now();
     auto done = std::make_shared<std::atomic<int>>(0);
+    asyik_test::thread_checks checks;
     for (int i = 0; i < 50; i++)
-      as->async([slow_limiter, done]() {
-        auto granted = slow_limiter->checkpoint("concurrent");
+      as->async([slow_limiter, done, &checks]() {
+        checks.run([&]() {
+          THREAD_REQUIRE(checks, slow_limiter->checkpoint("concurrent") == 1);
+        });
         (*done)++;
-        REQUIRE(granted == 1);
       });
     while (*done < 50) asyik::sleep_for(std::chrono::milliseconds(1));
+    checks.verify();
     LOG(INFO) << "done\n";
     remaining = slow_limiter->get_remaining("concurrent");
     REQUIRE(remaining >= 50);
@@ -122,11 +126,13 @@ TEST_CASE("Test complex async rate limit(achieve qps)")
     // Timing starts when the first worker runs: async() dispatch latency is
     // not part of the rate being measured.
     std::atomic<int64_t> start_ms(0);
+    std::atomic<int> num_running(num_worker);
 
     LOG(INFO) << "start emulating desired QPS=" << desired_qps << "...\n";
 
     for (int j = 0; j < num_worker; j++)
-      as->async([as, limiter, &total_granted, &total_requested, &start_ms]() {
+      as->async([as, limiter, &total_granted, &total_requested, &start_ms,
+                 &num_running]() {
         int64_t unset = 0;
         start_ms.compare_exchange_strong(unset, steady_now_ms());
         while (total_granted < target_quota) {
@@ -135,6 +141,7 @@ TEST_CASE("Test complex async rate limit(achieve qps)")
           asyik::sleep_for(
               std::chrono::microseconds((1000000 * num_worker) / desired_qps));
         }
+        num_running--;
       });
 
     while (total_granted < target_quota)
@@ -151,6 +158,9 @@ TEST_CASE("Test complex async rate limit(achieve qps)")
     LOG(INFO) << "total ms=" << elapsed_ms << "\n";
     LOG(INFO) << "total qps=" << current_qps << " (offered " << offered_qps
               << ")\n";
+
+    // workers use the variables of this fiber until they leave their loop
+    while (num_running > 0) asyik::sleep_for(std::chrono::milliseconds(1));
 
     // Workers pace themselves to exactly desired_qps, but a loaded machine
     // (or Windows' coarser sleeps) can make them offer less. The limiter must
@@ -181,11 +191,12 @@ TEST_CASE("Test complex async rate limit(contention)")
     std::atomic<int> total_granted(0);
     // Timing starts when the first worker runs (see above)
     std::atomic<int64_t> start_ms(0);
+    std::atomic<int> num_running(num_worker);
 
     LOG(INFO) << "start emulating high qps requests...\n";
 
     for (int j = 0; j < num_worker; j++)
-      as->async([as, limiter, &total_granted, &start_ms]() {
+      as->async([as, limiter, &total_granted, &start_ms, &num_running]() {
         int64_t unset = 0;
         start_ms.compare_exchange_strong(unset, steady_now_ms());
         while (total_granted < target_quota) {
@@ -193,6 +204,7 @@ TEST_CASE("Test complex async rate limit(contention)")
               limiter->checkpoint("check_status", 1 + (rand() % 4));
           asyik::sleep_for(std::chrono::microseconds(50));
         }
+        num_running--;
       });
 
     while (total_granted < target_quota)
@@ -204,6 +216,9 @@ TEST_CASE("Test complex async rate limit(contention)")
     LOG(INFO) << "total granted=" << granted << "\n";
     LOG(INFO) << "total ms=" << elapsed_ms << "\n";
     LOG(INFO) << "total qps=" << current_qps << "\n";
+
+    // workers use the variables of this fiber until they leave their loop
+    while (num_running > 0) asyik::sleep_for(std::chrono::milliseconds(1));
 
     REQUIRE(current_qps >= (desired_qps - 5));
     REQUIRE(current_qps <= (desired_qps + 1));

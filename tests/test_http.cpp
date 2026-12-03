@@ -3,6 +3,7 @@
 #include "libasyik/route_table.hpp"
 #include "libasyik/service.hpp"
 #include "test_tls_util.hpp"
+#include "thread_checks.hpp"
 
 namespace asyik {
 void _TEST_invoke_http(){};
@@ -708,11 +709,16 @@ TEST_CASE("test manual handling of http requests", "[http]")
       });
 #endif
 
+#ifdef LIBASYIK_ENABLE_SSL_SERVER
+  asyik_test::thread_checks checks;
+  std::atomic<int> counter{0};
+#endif
+
   asyik::sleep_for(std::chrono::milliseconds(100));
   as->execute([as, server
 #ifdef LIBASYIK_ENABLE_SSL_SERVER
                ,
-               server2
+               server2, &checks, &counter
 #endif
   ]() {
     {
@@ -728,20 +734,21 @@ TEST_CASE("test manual handling of http requests", "[http]")
 
     LOG(INFO) << "performing client requests from inside async()..\n";
 #ifdef LIBASYIK_ENABLE_SSL_SERVER
-    std::atomic<int> counter{0};
     for (int i = 0; i < 50; i++) {
-      as->async([as, &counter]() {
+      as->async([as, &checks, &counter]() {
         for (int j = 0; j < 10; j++) {
-          as->async([as, &counter]() {
-              auto req = asyik::http_easy_request(
-                  as, "GET", "https://127.0.0.1:4008/manual", "",
-                  {{"x-test", "ok"}});
+          as->async([as, &checks, &counter]() {
+              checks.run([&]() {
+                auto req = asyik::http_easy_request(
+                    as, "GET", "https://127.0.0.1:4008/manual", "",
+                    {{"x-test", "ok"}});
 
-              REQUIRE(req->response.result() == 200);
-              std::string x_test_reply{req->response.headers["x-test-reply"]};
-              std::string body = req->response.body;
-              REQUIRE(!body.compare("ok"));
-              REQUIRE(!x_test_reply.compare("amiiin"));
+                THREAD_REQUIRE(checks, req->response.result() == 200);
+                std::string x_test_reply{req->response.headers["x-test-reply"]};
+                std::string body = req->response.body;
+                THREAD_REQUIRE(checks, !body.compare("ok"));
+                THREAD_REQUIRE(checks, !x_test_reply.compare("amiiin"));
+              });
               counter++;
             }).get();
           asyik::sleep_for(std::chrono::milliseconds(1));
@@ -762,6 +769,9 @@ TEST_CASE("test manual handling of http requests", "[http]")
   });
 
   as->run();
+#ifdef LIBASYIK_ENABLE_SSL_SERVER
+  checks.verify();
+#endif
 }
 
 #ifdef _WIN32
@@ -776,90 +786,95 @@ TEST_CASE("Test reuse_port is exclusive on Windows", "[http]")
 #else
 TEST_CASE("Test for multithread server(SO_REUSEPORT)", "[http]")
 {
-  std::atomic<bool> stopped;
-  stopped = false;
+  constexpr int num_servers = 8;
+  std::atomic<bool> stopped{false};
+  std::atomic<int> num_ready{0};
+  asyik_test::thread_checks checks;
+  std::vector<std::thread> threads;
 
-  for (int i = 0; i < 8; i++) {
-    std::thread t([&stopped]() {
-      auto as = asyik::make_service();
-      LOG(INFO) << "tried to multi-bind(http)..\n";
-      auto server = asyik::make_http_server(as, "127.0.0.1", 4009, true);
-      LOG(INFO) << "multi-bind(http) success\n";
+  // The threads also create the first services of the process at the same time
+  // when this test runs alone.
+  for (int i = 0; i < num_servers; i++)
+    threads.emplace_back([&stopped, &num_ready, &checks]() {
+      bool ready = false;
+      checks.run([&]() {
+        auto as = asyik::make_service();
+        LOG(INFO) << "tried to multi-bind(http)..\n";
+        auto server = asyik::make_http_server(as, "127.0.0.1", 4009, true);
+        LOG(INFO) << "multi-bind(http) success\n";
 
-#ifdef LIBASYIK_ENABLE_SSL_SERVER
-      // This holds the self-signed certificate used by the server
-      ssl::context ctx{ssl::context::tlsv12};
-      load_server_certificate(ctx);
-
-      LOG(INFO) << "tried to multi-bind(https)..\n";
-      auto server2 =
-          asyik::make_https_server(as, std::move(ctx), "127.0.0.1", 4010, true);
-      LOG(INFO) << "multi-bind(https) success\n";
-#endif
-
-      bool flag_http = false;
-#ifdef LIBASYIK_ENABLE_SSL_SERVER
-      bool flag_https = false;
-#endif
-
-      server->on_http_request("/flag", "GET",
-#if __cplusplus >= 201402L
-                              [&flag_http](auto req, auto args) {
-#else
-        [&flag_http](http_request_ptr req, const http_route_args& args) {
-#endif
-                                flag_http = true;
-                                req->response.body = "flagging ok";
-                                req->response.result(200);
-                              });
+        bool flag_http = false;
+        server->on_http_request("/flag", "GET",
+                                [&flag_http](auto req, auto args) {
+                                  flag_http = true;
+                                  req->response.body = "flagging ok";
+                                  req->response.result(200);
+                                });
 
 #ifdef LIBASYIK_ENABLE_SSL_SERVER
-      server2->on_http_request("/flag", "GET",
-#if __cplusplus >= 201402L
-                               [&flag_https](auto req, auto args) {
-#else
-        [&flag_https](http_request_ptr req, const http_route_args& args) {
-#endif
-                                 flag_https = true;
-                                 req->response.body = "flagging ok";
-                                 req->response.result(200);
-                               });
+        // This holds the self-signed certificate used by the server
+        ssl::context ctx{ssl::context::tlsv12};
+        load_server_certificate(ctx);
+
+        LOG(INFO) << "tried to multi-bind(https)..\n";
+        auto server2 = asyik::make_https_server(as, std::move(ctx), "127.0.0.1",
+                                                4010, true);
+        LOG(INFO) << "multi-bind(https) success\n";
+
+        bool flag_https = false;
+        server2->on_http_request("/flag", "GET",
+                                 [&flag_https](auto req, auto args) {
+                                   flag_https = true;
+                                   req->response.body = "flagging ok";
+                                   req->response.result(200);
+                                 });
 #endif
 
-      as->execute([&stopped, as]() {
-        while (!stopped) asyik::sleep_for(std::chrono::milliseconds(10));
-        as->stop();
+        as->execute([&stopped, as]() {
+          while (!stopped) asyik::sleep_for(std::chrono::milliseconds(10));
+          as->stop();
+        });
+
+        ready = true;
+        num_ready++;
+        as->run();
+        THREAD_REQUIRE(checks, flag_http);
+#ifdef LIBASYIK_ENABLE_SSL_SERVER
+        THREAD_REQUIRE(checks, flag_https);
+#endif
       });
+      // the main thread must not wait for a server that failed to start
+      if (!ready) num_ready++;
+    });
 
-      as->run();
-      REQUIRE(flag_http);
-#ifdef LIBASYIK_ENABLE_SSL_SERVER
-      REQUIRE(flag_https);
-#endif
-    }  // namespace asyik
-    );
-    t.detach();
-  }
+  // A client that connects before the servers listen is refused, and one that
+  // connects before all of them do never reaches the late ones.
+  while (num_ready < num_servers)
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
 
   auto as = asyik::make_service();
   as->set_tls_client_context(asyik_test::test_client_context());
-  as->execute([&stopped, as]() {
-    for (int i = 0; i < 100; i++) {
-      auto req =
-          asyik::http_easy_request(as, "GET", "http://127.0.0.1:4009/flag");
-      REQUIRE(req->response.result() == 200);
+  as->execute([&checks, as]() {
+    checks.run([&]() {
+      for (int i = 0; i < 100; i++) {
+        auto req =
+            asyik::http_easy_request(as, "GET", "http://127.0.0.1:4009/flag");
+        THREAD_REQUIRE(checks, req->response.result() == 200);
 #ifdef LIBASYIK_ENABLE_SSL_SERVER
-      auto req2 =
-          asyik::http_easy_request(as, "GET", "https://127.0.0.1:4010/flag");
-      REQUIRE(req2->response.result() == 200);
+        auto req2 =
+            asyik::http_easy_request(as, "GET", "https://127.0.0.1:4010/flag");
+        THREAD_REQUIRE(checks, req2->response.result() == 200);
 #endif
-    }
-    stopped = true;
+      }
+    });
     as->stop();
   });
   as->run();
+
+  stopped = true;
+  for (auto& t : threads) t.join();
+  checks.verify();
   LOG(INFO) << "testing multithread http server done\n";
-  asyik::sleep_for(std::chrono::milliseconds(500));
 }
 #endif
 
@@ -1164,13 +1179,19 @@ TEST_CASE("Test WS close handling", "[http]")
 
   asyik::sleep_for(std::chrono::milliseconds(100));
 
-  std::thread t([as_host = as]() {
+  asyik_test::thread_checks checks;
+  std::thread t([as_host = as, &checks]() {
     auto as = asyik::make_service();
 
     LOG(INFO) << "Testing ws close handling\n";
     int cnt = 32;
     for (int i = 0; i < 32; i++)
-      as->execute([as, &cnt]() {
+      as->execute([as, &cnt, &checks]() {
+        // also stop when a check fails
+        std::shared_ptr<void> done(nullptr, [as, &cnt](void*) {
+          if (!(--cnt)) as->stop();
+        });
+
         LOG(INFO) << "Scenario 1: close without standby read\n";
         for (int n = 0; n < 50; n++) {
           try {
@@ -1189,14 +1210,15 @@ TEST_CASE("Test WS close handling", "[http]")
             for (int i = 0; i < 2; i++) {
               ws->send_string("halo");
               auto s = ws->get_string();
-              REQUIRE(!s.compare("halo"));
+              THREAD_REQUIRE(checks, !s.compare("halo"));
 
               ws->write_basic_buffer(*binary);
               std::vector<uint8_t> b;
               b.resize(1 * 1024 * 1024);
               auto sz = ws->read_basic_buffer(b);
               b.resize(sz);
-              REQUIRE(std::equal(binary->begin(), binary->end(), b.begin()));
+              THREAD_REQUIRE(checks, std::equal(binary->begin(), binary->end(),
+                                                b.begin()));
               asyik::sleep_for(std::chrono::milliseconds(rand() % 5));
             }
 
@@ -1205,7 +1227,7 @@ TEST_CASE("Test WS close handling", "[http]")
             asyik::sleep_for(std::chrono::milliseconds(rand() % 10));
           } catch (std::exception& e) {
             LOG(ERROR) << "websocket binary failed. What: " << e.what() << "\n";
-            REQUIRE(false);
+            THREAD_REQUIRE(checks, false);
           }
           asyik::sleep_for(std::chrono::milliseconds(rand() % 10));
         }
@@ -1228,14 +1250,15 @@ TEST_CASE("Test WS close handling", "[http]")
             for (int i = 0; i < 2; i++) {
               ws->send_string("halo");
               auto s = ws->get_string();
-              REQUIRE(!s.compare("halo"));
+              THREAD_REQUIRE(checks, !s.compare("halo"));
 
               ws->write_basic_buffer(*binary);
               std::vector<uint8_t> b;
               b.resize(1 * 1024 * 1024);
               auto sz = ws->read_basic_buffer(b);
               b.resize(sz);
-              REQUIRE(std::equal(binary->begin(), binary->end(), b.begin()));
+              THREAD_REQUIRE(checks, std::equal(binary->begin(), binary->end(),
+                                                b.begin()));
               asyik::sleep_for(std::chrono::milliseconds(rand() % 5));
             }
 
@@ -1250,7 +1273,7 @@ TEST_CASE("Test WS close handling", "[http]")
             ws->close(websocket_close_code::normal, "closed normally");
           } catch (std::exception& e) {
             LOG(ERROR) << "websocket binary failed. What: " << e.what() << "\n";
-            REQUIRE(false);
+            THREAD_REQUIRE(checks, false);
           }
           asyik::sleep_for(std::chrono::milliseconds(rand() % 10));
         }
@@ -1273,14 +1296,15 @@ TEST_CASE("Test WS close handling", "[http]")
             for (int i = 0; i < 2; i++) {
               ws->send_string("halo");
               auto s = ws->get_string();
-              REQUIRE(!s.compare("halo"));
+              THREAD_REQUIRE(checks, !s.compare("halo"));
 
               ws->write_basic_buffer(*binary);
               std::vector<uint8_t> b;
               b.resize(1 * 1024 * 1024);
               auto sz = ws->read_basic_buffer(b);
               b.resize(sz);
-              REQUIRE(std::equal(binary->begin(), binary->end(), b.begin()));
+              THREAD_REQUIRE(checks, std::equal(binary->begin(), binary->end(),
+                                                b.begin()));
               asyik::sleep_for(std::chrono::milliseconds(rand() % 5));
             }
 
@@ -1294,7 +1318,7 @@ TEST_CASE("Test WS close handling", "[http]")
             asyik::sleep_for(std::chrono::milliseconds(rand() % 10));
           } catch (std::exception& e) {
             LOG(ERROR) << "websocket binary failed. What: " << e.what() << "\n";
-            REQUIRE(false);
+            THREAD_REQUIRE(checks, false);
           }
           asyik::sleep_for(std::chrono::milliseconds(rand() % 10));
         }
@@ -1317,21 +1341,22 @@ TEST_CASE("Test WS close handling", "[http]")
             for (int i = 0; i < 2; i++) {
               ws->send_string("halo");
               auto s = ws->get_string();
-              REQUIRE(!s.compare("halo"));
+              THREAD_REQUIRE(checks, !s.compare("halo"));
 
               ws->write_basic_buffer(*binary);
               std::vector<uint8_t> b;
               b.resize(1 * 1024 * 1024);
               auto sz = ws->read_basic_buffer(b);
               b.resize(sz);
-              REQUIRE(std::equal(binary->begin(), binary->end(), b.begin()));
+              THREAD_REQUIRE(checks, std::equal(binary->begin(), binary->end(),
+                                                b.begin()));
               asyik::sleep_for(std::chrono::milliseconds(rand() % 5));
             }
 
             asyik::sleep_for(std::chrono::milliseconds(rand() % 10));
           } catch (std::exception& e) {
             LOG(ERROR) << "websocket binary failed. What: " << e.what() << "\n";
-            REQUIRE(false);
+            THREAD_REQUIRE(checks, false);
           }
           asyik::sleep_for(std::chrono::milliseconds(rand() % 10));
         }
@@ -1344,12 +1369,12 @@ TEST_CASE("Test WS close handling", "[http]")
           try {
             while (1) {
               auto s = ws->get_string();
-              REQUIRE(!s.compare("halo"));
+              THREAD_REQUIRE(checks, !s.compare("halo"));
             }
           } catch (asyik::already_closed_error& e) {
           } catch (std::exception& e) {
             LOG(ERROR) << "websocket binary failed. What: " << e.what() << "\n";
-            REQUIRE(false);
+            THREAD_REQUIRE(checks, false);
           }
 
           try {
@@ -1357,22 +1382,20 @@ TEST_CASE("Test WS close handling", "[http]")
           } catch (asyik::network_timeout_error& e) {
           } catch (std::exception& e) {
             LOG(ERROR) << "websocket close failed. What: " << e.what() << "\n";
-            REQUIRE(false);
+            THREAD_REQUIRE(checks, false);
           }
 
           asyik::sleep_for(std::chrono::milliseconds(rand() % 10));
         }
-
-        if (!(--cnt)) as->stop();
       });
 
     as->run();
     as_host->stop();
   });
 
-  t.detach();
-
   as->run();
+  t.join();
+  checks.verify();
 }
 
 // ---------------------------------------------------------------------------
@@ -1560,6 +1583,8 @@ TEST_CASE("Test HTTP keep-alive and connection-close behavior",
     // ------------------------------------------------------------------ //
     {
       bool server_closed = false;
+      auto status = http::status::unknown;
+      bool keep_alive = true;
       auto ex = run_bg([&] {
         net::io_context ioc;
         auto sock = connect_raw(ioc, "127.0.0.1", 4015);
@@ -1568,9 +1593,8 @@ TEST_CASE("Test HTTP keep-alive and connection-close behavior",
         // First request with explicit Connection: close
         auto res = one_request(sock, buf, http::verb::get, "/ping", 11,
                                /*explicit_close=*/true);
-        REQUIRE(res.result() == http::status::ok);
-        // Server side: need_eof() must be true → server already sent FIN
-        REQUIRE(!res.keep_alive());
+        status = res.result();
+        keep_alive = res.keep_alive();
 
         // A second read must hit EOF immediately.
         boost::beast::error_code ec;
@@ -1582,6 +1606,9 @@ TEST_CASE("Test HTTP keep-alive and connection-close behavior",
       });
 
       if (ex) std::rethrow_exception(ex);
+      REQUIRE(status == http::status::ok);
+      // Server side: need_eof() must be true → server already sent FIN
+      REQUIRE(!keep_alive);
       REQUIRE(server_closed);
       INFO("Connection: close – server closed TCP after one response");
     }
@@ -1592,6 +1619,8 @@ TEST_CASE("Test HTTP keep-alive and connection-close behavior",
     // ------------------------------------------------------------------ //
     {
       bool server_closed = false;
+      auto status = http::status::unknown;
+      bool keep_alive = true;
       auto ex = run_bg([&] {
         net::io_context ioc;
         auto sock = connect_raw(ioc, "127.0.0.1", 4015);
@@ -1599,9 +1628,8 @@ TEST_CASE("Test HTTP keep-alive and connection-close behavior",
 
         // HTTP/1.0 request – no keep-alive negotiated
         auto res = one_request(sock, buf, http::verb::get, "/ping", 10);
-        REQUIRE(res.result() == http::status::ok);
-        // Server must not advertise keep-alive for HTTP/1.0
-        REQUIRE(!res.keep_alive());
+        status = res.result();
+        keep_alive = res.keep_alive();
 
         boost::beast::error_code ec;
         http::response<http::string_body> res2;
@@ -1612,6 +1640,9 @@ TEST_CASE("Test HTTP keep-alive and connection-close behavior",
       });
 
       if (ex) std::rethrow_exception(ex);
+      REQUIRE(status == http::status::ok);
+      // Server must not advertise keep-alive for HTTP/1.0
+      REQUIRE(!keep_alive);
       REQUIRE(server_closed);
       INFO("HTTP/1.0 – server closed TCP after one response");
     }

@@ -1,0 +1,9 @@
+# Boost.Fiber's shared states are released with a release decrement plus an
+# acquire fence; TSan does not model fences. The first frame can be inlined.
+race:boost::fibers::detail::intrusive_ptr_release
+race:boost::fibers::detail::shared_state_object*::deallocate_future
+race:boost::fibers::detail::shared_state_object*::~shared_state_object
+# libstdc++ fills the cache of the shared "C" locale facet without a lock, always
+# with the same values. Seen when std::regex is compiled.
+race:std::ctype<char>::narrow
+race:std::__detail::_Scanner<char>::_M_eat_escape_ecma

@@ -1,11 +1,17 @@
 // HTTP client/server edge cases: handler failures, multipart responses split
 // over several writes or malformed, WebSocket upgrade errors, invalid URLs.
-// Uses ports 4310-4313.
+// Uses ports 4310-4314.
 
 #include "catch2/catch.hpp"
 #include "libasyik/http.hpp"
 #include "libasyik/service.hpp"
 #include "test_tls_util.hpp"
+
+#ifndef _WIN32
+#include <fcntl.h>
+#include <sys/resource.h>
+#include <unistd.h>
+#endif
 
 using namespace asyik;
 using namespace asyik_test;
@@ -231,4 +237,120 @@ TEST_CASE("Pipelined requests are all answered", "[http]")
     REQUIRE(first < second);
     REQUIRE(second < third);
   });
+}
+
+#ifndef _WIN32
+namespace {
+
+// Uses up every file descriptor the process may open, until release().
+class descriptor_exhaustion {
+ public:
+  descriptor_exhaustion()
+  {
+    getrlimit(RLIMIT_NOFILE, &original_);
+    rlimit low = original_;
+    if (low.rlim_cur > 1024) low.rlim_cur = 1024;
+    setrlimit(RLIMIT_NOFILE, &low);
+    for (int fd; (fd = open("/dev/null", O_RDONLY)) >= 0;) fds_.push_back(fd);
+  }
+  ~descriptor_exhaustion() { release(); }
+
+  void release()
+  {
+    for (int fd : fds_) close(fd);
+    fds_.clear();
+    setrlimit(RLIMIT_NOFILE, &original_);
+  }
+
+ private:
+  rlimit original_{};
+  std::vector<int> fds_;
+};
+
+}  // namespace
+
+TEST_CASE("The server keeps accepting after running out of file descriptors",
+          "[http]")
+{
+  auto as = make_service();
+  auto server = make_http_server(as, "127.0.0.1", 4314);
+  server->on_http_request("/ok",
+                          [](http_request_ptr req, const http_route_args&) {
+                            req->response.body = "fine";
+                            req->response.result(200);
+                          });
+
+  run_client(as, server, [=]() {
+    // opened first: connecting needs no new descriptor, but accepting does
+    asio::ip::tcp::socket queued(as->get_io_service());
+    queued.open(asio::ip::tcp::v4());
+
+    descriptor_exhaustion exhaustion;
+    queued
+        .async_connect({asio::ip::make_address("127.0.0.1"), 4314},
+                       use_fiber_future)
+        .get();
+    asyik::sleep_for(std::chrono::milliseconds(250));  // accept fails meanwhile
+    exhaustion.release();
+
+    // an exception here would end the fiber without failing the test
+    std::string body;
+    try {
+      body = http_easy_request(as, 3000, "GET", "http://127.0.0.1:4314/ok", "",
+                               {})
+                 ->response.body;
+    } catch (std::exception& e) {
+      body = e.what();
+    }
+    REQUIRE(body == "fine");
+  });
+}
+#endif
+
+TEST_CASE("websocket close() drops a connection whose peer does not answer",
+          "[http][websocket]")
+{
+  // close() used to return after its timeout with async_close still pending.
+  // Destroying a TLS websocket then freed the OpenSSL engine that operation
+  // was going to use (see also "TLS websocket keeps working after its server
+  // is gone" with LIBASYIK_SANITIZER=address).
+  asio::io_context peer_io;
+  tcp::acceptor acceptor(peer_io, tcp::endpoint(tcp::v4(), 0));
+  const auto port = acceptor.local_endpoint().port();
+  std::atomic<bool> peer_saw_eof{false};
+
+  // accepts the websocket and then only reads raw bytes
+  std::thread peer([&]() {
+    beast::error_code ec;
+    beast::websocket::stream<tcp::socket> ws(acceptor.accept());
+    ws.accept(ec);
+    char buf[256];
+    while (!ec) ws.next_layer().read_some(asio::buffer(buf), ec);
+    peer_saw_eof = true;
+  });
+
+  auto as = asyik::make_service();
+  bool closed_in_time = false;
+  std::chrono::steady_clock::duration took{};
+  as->execute([&]() {
+    struct stopper {
+      asyik::service_ptr as;
+      ~stopper() { as->stop(); }
+    } stop_on_exit{as};
+
+    auto client = asyik::make_websocket_connection(
+        as, "ws://127.0.0.1:" + std::to_string(port) + "/");
+    const auto start = std::chrono::steady_clock::now();
+    client->close(websocket_close_code::normal, "bye");
+    took = std::chrono::steady_clock::now() - start;
+
+    // the client still exists: its destructor is not what closes the socket
+    for (int i = 0; i < 100 && !peer_saw_eof; i++)
+      asyik::sleep_for(std::chrono::milliseconds(20));
+    closed_in_time = peer_saw_eof;
+  });
+  as->run();
+  peer.join();
+  REQUIRE(closed_in_time);
+  REQUIRE(took < std::chrono::seconds(5));
 }

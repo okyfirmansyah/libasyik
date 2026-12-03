@@ -613,4 +613,74 @@ TEST_CASE("Queries on a listening session while notifications arrive", "[sql]")
   });
 }
 
+TEST_CASE("A suspended notification delivery does not block the connection",
+          "[sql]")
+{
+  // Delivering notifications can suspend the worker fiber. It used to do so
+  // holding conn_mtx, a thread mutex: once queries on the same session had
+  // blocked every other worker, the suspended fiber's own worker took one too
+  // and waited for a mutex it already held.
+  auto as = asyik::make_service();
+  auto pool = make_sql_pool(sql_backend_postgresql, admin_conn, 1);
+  // more queries than async() workers
+  const int queries = 1 + 8 * std::max(1u, std::thread::hardware_concurrency());
+  std::atomic<bool> done{false};
+  std::thread watchdog([&done]() {
+    for (int i = 0; i < 300 && !done; i++)
+      std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    if (!done) {
+      std::cerr << "FATAL: queries on a listening session deadlocked\n";
+      std::_Exit(1);
+    }
+  });
+
+  run_in_service(as, [=]() {
+    auto listener = pool->get_session(as);
+    auto received = std::make_shared<std::atomic<int>>(0);
+    listener->listen(
+        "asyik_suspend",
+        [received](const std::string&, const std::string&) { (*received)++; });
+
+    std::vector<fibers::future<void>> pending;
+    {
+      // makes the first delivery suspend
+      std::lock_guard<fibers::mutex> l(listener->notify_mtx);
+      for (int i = 0; i < queries; i++)
+        pending.push_back(as->execute([listener]() {
+          listener->query("SELECT pg_notify('asyik_suspend', 'x')");
+        }));
+      asyik::sleep_for(std::chrono::milliseconds(1000));
+    }
+    for (auto& f : pending) f.get();
+    REQUIRE(wait_for([&]() { return *received == queries; }));
+    listener->unlisten("asyik_suspend");
+  });
+  done = true;
+  watchdog.join();
+}
+
+TEST_CASE("Stopping the service while waiting for a pooled session", "[sql]")
+{
+  auto as = asyik::make_service();
+  auto pool = make_sql_pool(sql_backend_sqlite3, ":memory:", 1);
+  auto held = pool->get_session(as);
+  bool interrupted = false;
+
+  as->execute([=, &interrupted]() {
+    as->execute([as]() { as->stop(); });
+    try {
+      auto ses = pool->get_session(as);  // pool exhausted: waits
+    } catch (service_terminated_error&) {
+      interrupted = true;
+    }
+  });
+  as->run();
+  REQUIRE(interrupted);
+
+  // the pool is still usable
+  held.reset();
+  auto as2 = asyik::make_service();
+  REQUIRE(pool->get_session(as2));
+}
+
 }  // namespace asyik
